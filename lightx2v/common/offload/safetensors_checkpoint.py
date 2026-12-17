@@ -14,7 +14,7 @@ if sys.platform == "darwin":
 import torch
 from safetensors import safe_open
 
-_BLOCK_KEY_RE = re.compile(r"^transformer_blocks\.(\d+)\.")
+_BLOCK_KEY_RE = re.compile(r"^(?:transformer_blocks|blocks)\.(\d+)\.")
 
 
 class SafetensorsCheckpoint:
@@ -111,6 +111,24 @@ class SafetensorsCheckpoint:
                 for name in sorted(by_shard[shard_name]):
                     tensors[name] = shard.get_tensor(name)
         return tensors
+
+    def shard_names_for(self, names):
+        """Group requested tensor names by their indexed safetensors shard."""
+        by_shard = defaultdict(list)
+        for name in names:
+            if name not in self.weight_map:
+                raise KeyError(f"Safetensors checkpoint is missing requested tensor: {name}")
+            by_shard[self.weight_map[name]].append(name)
+        return by_shard
+
+    def load_shard_tensors(self, shard_name, names, device="cpu"):
+        """Load selected tensors from one shard and release its file handle."""
+        expected = set(names)
+        with safe_open(self.checkpoint_dir / shard_name, framework="pt", device=device) as shard:
+            missing = expected - set(shard.keys())
+            if missing:
+                raise KeyError(f"Safetensors shard {shard_name} is missing tensors: {sorted(missing)}")
+            return {name: shard.get_tensor(name) for name in names}
 
 
 __all__ = ["SafetensorsCheckpoint"]

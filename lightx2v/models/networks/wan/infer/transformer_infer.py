@@ -48,6 +48,11 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         self.mxfp8_fuse_enable = self.config.get("mxfp8_fuse_enable", True)
         self.infer_dtype = GET_DTYPE()
         self.sensitive_layer_dtype = GET_SENSITIVE_DTYPE()
+        self.ffn_chunk_size = config.get("ffn_chunk_size", 0)
+        if isinstance(self.ffn_chunk_size, bool) or not isinstance(self.ffn_chunk_size, int):
+            raise TypeError("ffn_chunk_size must be a non-negative integer")
+        if self.ffn_chunk_size < 0:
+            raise ValueError("ffn_chunk_size must be a non-negative integer")
 
         if self.seq_parallel:
             self.seq_p_group = self.config.get("device_mesh").get_group(mesh_dim="seq_p")
@@ -479,18 +484,49 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                 c_shift_msa=mxfp8_modulate_shift,
             )
 
-        y = phase.ffn_0.apply(norm2_out)
+        y = self._apply_ffn(phase, norm2_out)
         if self.clean_cuda_cache:
             del norm2_out, x
             torch_device_module.empty_cache()
-        if (ffn := getattr(phase, "ffn_gelu", None)) is not None:
-            return ffn.apply(y)
-        y = torch.nn.functional.gelu(y, approximate="tanh")
-        if self.clean_cuda_cache:
-            torch_device_module.empty_cache()
-        y = phase.ffn_2.apply(y)
-
         return y
+
+    def _apply_ffn(self, phase, norm2_out):
+        """Apply Wan's FFN, optionally limiting the token-wise activation size."""
+        chunk_size = self.ffn_chunk_size
+        token_count = norm2_out.shape[-2]
+        if chunk_size == 0 or token_count <= chunk_size:
+            y = phase.ffn_0.apply(norm2_out)
+            if (ffn := getattr(phase, "ffn_gelu", None)) is not None:
+                return ffn.apply(y)
+            y = torch.nn.functional.gelu(y, approximate="tanh")
+            if self.clean_cuda_cache:
+                torch_device_module.empty_cache()
+            return phase.ffn_2.apply(y)
+
+        output = None
+        for start in range(0, token_count, chunk_size):
+            chunk = norm2_out.narrow(-2, start, min(chunk_size, token_count - start))
+            y = phase.ffn_0.apply(chunk)
+            if (ffn := getattr(phase, "ffn_gelu", None)) is not None:
+                y = ffn.apply(y)
+            else:
+                y = torch.nn.functional.gelu(y, approximate="tanh")
+                if self.clean_cuda_cache:
+                    torch_device_module.empty_cache()
+                y = phase.ffn_2.apply(y)
+
+            if output is None:
+                output = torch.empty(
+                    (*y.shape[:-2], token_count, y.shape[-1]),
+                    dtype=y.dtype,
+                    device=y.device,
+                )
+            output.narrow(-2, start, y.shape[-2]).copy_(y)
+            del chunk, y
+            if self.clean_cuda_cache:
+                torch_device_module.empty_cache()
+
+        return output
 
     def post_process(self, x, y, c_gate_msa, pre_infer_out=None):
         if y is None:

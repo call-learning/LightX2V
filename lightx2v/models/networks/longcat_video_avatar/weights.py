@@ -7,6 +7,8 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
+from lightx2v.common.offload.loading_diagnostics import loading_phase
+from lightx2v.common.offload.safetensors_checkpoint import SafetensorsCheckpoint
 from lightx2v.common.ops.mm.mm_weight import MMWeight
 from lightx2v.models.schedulers.longcat_video_avatar.scheduler import lora_strengths_by_step
 from lightx2v.utils.registry_factory import CONV3D_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, RMS_WEIGHT_REGISTER
@@ -65,6 +67,31 @@ class AvatarLoRALinear(MMWeight):
 
 def linear(prefix, mm_type="Default", *, bias=True):
     return MM_WEIGHT_REGISTER[mm_type](f"{prefix}.weight", f"{prefix}.bias" if bias else None)
+
+
+def assign_streaming_leaves(checkpoint_reader, leaves, device, dtype_for):
+    """Assign LongCat weight leaves one safetensors shard at a time."""
+    leaf_specs = []
+    for _, weight in leaves:
+        names = [name for name, _, _ in weight.base_attrs]
+        shards = {checkpoint_reader.shard_for_tensor(name) for name in names}
+        if len(shards) != 1:
+            raise ValueError(f"LongCat weight leaf spans multiple safetensors shards: {names}")
+        leaf_specs.append((weight, names, dtype_for(weight)))
+
+    by_shard = checkpoint_reader.shard_names_for([name for _, names, _ in leaf_specs for name in names])
+    assigned = 0
+    for shard_name, names in by_shard.items():
+        shard = checkpoint_reader.load_shard_tensors(shard_name, names, device=str(device))
+        for weight, leaf_names, dtype in leaf_specs:
+            if not all(name in shard for name in leaf_names):
+                continue
+            weight.load({name: shard[name].to(device=device, dtype=dtype) for name in leaf_names})
+            assigned += 1
+        del shard
+    if assigned != len(leaf_specs):
+        raise ValueError(f"Only assigned {assigned} of {len(leaf_specs)} LongCat weight leaves")
+    return assigned
 
 
 class AvatarFP8PhaseLinear(WeightModule):
@@ -172,17 +199,36 @@ class AvatarWeights(WeightModule):
         self.add_module("final_modulation", linear("final_layer.adaLN_modulation.1", "Default-ForceFp32"))
         self.add_module("final_out", linear("final_layer.linear", "Default-ForceFp32"))
 
-        checkpoint = load_weights(checkpoint_path)
+        streaming = bool(config.get("streaming_dit_load", False))
+        if streaming and not Path(checkpoint_path).is_dir() and Path(checkpoint_path).suffix != ".safetensors":
+            raise ValueError("streaming_dit_load requires a safetensors file or directory")
+        checkpoint = None if streaming else load_weights(checkpoint_path)
+        checkpoint_reader = SafetensorsCheckpoint(checkpoint_path) if streaming else None
         default_dtype = None if quantized else torch.bfloat16
         with ExitStack() as files:
             if not quantized:
                 root = Path(config["model_path"])
                 adapters = [files.enter_context(safe_open(root / folder / "lora.safetensors", framework="pt")) for folder in ("loraA", "loraB")]
-            for _, weight in self.named_weight_leaves():
-                dtype = weight.sensitive_layer_dtype if isinstance(weight, LN_WEIGHT_REGISTER["torch"]) else default_dtype
-                weight.load({name: checkpoint.pop(name).to(device=device, dtype=dtype) for name, _, _ in weight.base_attrs})
-                if isinstance(weight, AvatarLoRALinear):
-                    weight.load_adapters(adapters, phases)
+            with loading_phase("longcat-avatar-dit", mode="streaming" if streaming else "eager"):
+                leaves = list(self.named_weight_leaves())
+                if streaming:
+                    assign_streaming_leaves(
+                        checkpoint_reader,
+                        leaves,
+                        device,
+                        lambda weight: weight.sensitive_layer_dtype if isinstance(weight, LN_WEIGHT_REGISTER["torch"]) else default_dtype,
+                    )
+                    for _, weight in leaves:
+                        if isinstance(weight, AvatarLoRALinear):
+                            weight.load_adapters(adapters, phases)
+                else:
+                    for _, weight in leaves:
+                        dtype = weight.sensitive_layer_dtype if isinstance(weight, LN_WEIGHT_REGISTER["torch"]) else default_dtype
+                        source = {name: checkpoint.pop(name) for name, _, _ in weight.base_attrs}
+                        weight.load({name: tensor.to(device=device, dtype=dtype) for name, tensor in source.items()})
+                        del source
+                        if isinstance(weight, AvatarLoRALinear):
+                            weight.load_adapters(adapters, phases)
 
     def select_lora(self, strengths):
         if not self.merged_projections:

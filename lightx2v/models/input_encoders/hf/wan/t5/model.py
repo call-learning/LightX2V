@@ -20,6 +20,8 @@ if str(project_root) not in sys.path:
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList  # noqa E402
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager, record_stream  # noqa E402
+from lightx2v.common.offload.loading_diagnostics import loading_phase  # noqa E402
+from lightx2v.common.offload.prepared_checkpoint import PreparedCheckpoint  # noqa E402
 from lightx2v.common.offload.resident import ResidentBlocks, uniform_resident_indices  # noqa E402
 from lightx2v.common.ops import *  # noqa E402
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason  # noqa E402
@@ -873,6 +875,7 @@ class T5EncoderModel:
         dtype=torch.bfloat16,
         device=torch.device("cuda"),
         checkpoint_path=None,
+        prepared_checkpoint_path=None,
         tokenizer_path=None,
         shard_fn=None,
         cpu_offload=False,
@@ -895,6 +898,20 @@ class T5EncoderModel:
             self.checkpoint_path = t5_quantized_ckpt
         else:
             self.checkpoint_path = checkpoint_path
+        self.prepared_checkpoint_path = prepared_checkpoint_path
+        if lazy_load and prepared_checkpoint_path is None and Path(checkpoint_path).suffix in {".pt", ".pth", ".tar"}:
+            raise ValueError(
+                "t5_lazy_load requires t5_prepared_checkpoint pointing to a prepared safetensors directory; "
+                f"the configured checkpoint is {checkpoint_path}"
+            )
+        if prepared_checkpoint_path is not None:
+            if not lazy_load:
+                raise ValueError("t5_prepared_checkpoint requires t5_lazy_load=true")
+            self.prepared_checkpoint = PreparedCheckpoint(prepared_checkpoint_path, checkpoint_path)
+            lazy_load_path = prepared_checkpoint_path
+        else:
+            self.prepared_checkpoint = None
+            lazy_load_path = self.checkpoint_path
         self.tokenizer_path = tokenizer_path
         if dummy_model and cpu_offload and (t5_quantized or lazy_load):
             raise ValueError("T5 dummy_model with CPU offload requires t5_quantized=false and t5_lazy_load=false")
@@ -916,7 +933,7 @@ class T5EncoderModel:
                 quantized=t5_quantized,
                 quant_scheme=quant_scheme,
                 lazy_load=lazy_load,
-                lazy_load_path=self.checkpoint_path,
+                lazy_load_path=lazy_load_path,
                 rms_norm_type=rms_norm_type,
                 tp_group=tp_group,
             )
@@ -925,14 +942,20 @@ class T5EncoderModel:
         )
 
         if not dummy_model:
-            if cpu_weight_store:
-                from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
-                from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+            mode = "prepared-streaming" if self.prepared_checkpoint is not None else "eager"
+            with loading_phase("wan-t5-checkpoint", mode=mode):
+                if cpu_weight_store:
+                    from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+                    from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
 
-                checkpoint = attach_checkpoint(cpu_weight_store, self.checkpoint_path, None if t5_quantized else dtype, register_cuda=cpu_offload)
-                weights_dict = checkpoint.tensors
-            else:
-                weights_dict = load_weights(self.checkpoint_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)
+                    checkpoint = attach_checkpoint(cpu_weight_store, self.checkpoint_path, None if t5_quantized else dtype, register_cuda=cpu_offload)
+                    weights_dict = checkpoint.tensors
+                else:
+                    if self.prepared_checkpoint is not None:
+                        startup_names = [name for name in self.prepared_checkpoint.tensor_names if not name.startswith("blocks.")]
+                        weights_dict = self.prepared_checkpoint.load_tensors(startup_names)
+                    else:
+                        weights_dict = load_weights(self.checkpoint_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)
             if "shared.weight" in weights_dict:
                 weights_dict = remap_hf_umt5_weights(weights_dict, model.num_layers)
             if tp_group is not None:
@@ -957,7 +980,11 @@ class T5EncoderModel:
                 del block_weights_dict
                 gc.collect()
 
-            model.load_state_dict(weights_dict, assign=bool(cpu_weight_store))
+            model.load_state_dict(
+                weights_dict,
+                strict=self.prepared_checkpoint is None,
+                assign=bool(cpu_weight_store),
+            )
             if cpu_weight_store and cpu_offload:
                 from lightx2v.common.offload.module_adapter import ModuleCPUWeights
 

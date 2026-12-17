@@ -376,6 +376,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             dtype=torch.bfloat16,
             device=t5_device,
             checkpoint_path=t5_original_ckpt,
+            prepared_checkpoint_path=self.config.get("t5_prepared_checkpoint"),
             tokenizer_path=tokenizer_path,
             shard_fn=None,
             cpu_offload=t5_offload,
