@@ -72,6 +72,9 @@ dependencies = [
     "decord",
     "av>=17",
     "torchada>=0.1.10",
+    "pyzmq>=27.3.0",
+    "flashinfer-python>=0.7.6.post1",
+    "httpx>=0.29.0",
 ]
 
 [project.optional-dependencies]
@@ -122,3 +125,24 @@ ignore = ["F"]
 [tool.ruff.lint.isort]
 known-first-party = ["lightx2v"]
 case-sensitive = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
+torchaudio = { index = "pytorch-cu130" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[dependency-groups]
+dev = [
+    "cmake>=4.5.1",
+    "ninja>=1.13.2",
+    "packaging>=26.4",
+    "scikit-build-core>=1.2.0",
+    "setuptools>=84.2.1",
+    "wheel>=0.48.0",
+]
+
